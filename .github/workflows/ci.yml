@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
     # Documentation-only pushes do not need the backend matrix. Keep this
     # list in sync with pull_request below: if any non-doc file changes, CI
     # still runs. `**.md` covers every Markdown file at any depth.
@@ -13,11 +14,21 @@ on:
       - LICENSE
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
     paths-ignore:
       - 'docs/**'
       - 'specs/**'
       - '**.md'
       - LICENSE
+  schedule:
+    # Weekly extended run, skipped by ci-scope if main has no commit in 7 days.
+    - cron: '0 3 * * 0'
+  workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: 'Run extended backend matrix'
+        type: boolean
+        default: true
 
 # github.ref differs between the two events that can start this workflow for
 # one branch -- refs/heads/<branch> on push, refs/pull/<n>/merge on
@@ -30,18 +41,89 @@ on:
 # share a branch name, and keying on the name alone would let one cancel the
 # other's whole matrix. github.event.pull_request is null on push, so that
 # falls back to this repository.
+#
+# Two-speed CI: fast checks run on every PR/main push; the extended matrix is
+# selected by ci-scope. A full-ci label event must not cancel the fast gate
+# that is already running on the same PR, and tags must never be cancelled so
+# a release build cannot be truncated. Schedule runs use their own group so a
+# quick no-op check cannot cancel an in-progress push run.
 concurrency:
   group: >-
-    ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+    ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') && github.event.action != 'labeled' }}
 
 jobs:
+
+  # Two-speed selector. Fast checks run on every PR and main push. The
+  # extended matrix runs only when a PR carries the full-ci label, a v* tag is
+  # pushed, the weekly schedule sees a recent commit on main, or a manual
+  # dispatch requests the full matrix. Adding another label must not re-run
+  # the fast gate.
+  ci-scope:
+    name: CI scope
+    if: ${{ github.event_name != 'pull_request' || github.event.action != 'labeled' || github.event.label.name == 'full-ci' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      run_fast: ${{ steps.decide.outputs.run_fast }}
+      run_extended: ${{ steps.decide.outputs.run_extended }}
+    steps:
+      - uses: actions/checkout@v4
+        if: ${{ github.event_name == 'schedule' }}
+        with:
+          fetch-depth: 0
+
+      - name: Decide CI scope
+        id: decide
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          LABEL_NAME: ${{ github.event.label.name }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          REF: ${{ github.ref }}
+          FULL_MATRIX: ${{ inputs.full_matrix }}
+        run: |
+          set -euo pipefail
+          run_fast=false
+          run_extended=false
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$EVENT_ACTION" == "labeled" ]]; then
+              if [[ "$LABEL_NAME" == "full-ci" ]]; then
+                run_extended=true
+              fi
+            else
+              run_fast=true
+              if [[ "$PR_LABELS" == *'"full-ci"'* ]]; then
+                run_extended=true
+              fi
+            fi
+          elif [[ "$REF" == refs/tags/v* ]]; then
+            run_fast=true
+            run_extended=true
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            run_fast=true
+            if [[ "$FULL_MATRIX" == "true" ]]; then
+              run_extended=true
+            fi
+          elif [[ "$EVENT_NAME" == "schedule" ]]; then
+            if [[ -n "$(git log -1 --since='7 days ago' HEAD)" ]]; then
+              run_extended=true
+            fi
+          else
+            run_fast=true
+          fi
+          echo "run_fast=${run_fast}" >> "$GITHUB_OUTPUT"
+          echo "run_extended=${run_extended}" >> "$GITHUB_OUTPUT"
+          echo "CI scope: event=${EVENT_NAME} action=${EVENT_ACTION} fast=${run_fast} extended=${run_extended}"
 
   # Select per-backend jobs from the actual change set. Backend-specific
   # changes run that backend only; shared code/build/test changes run all
   # registered backends; docs-only paths are already filtered by paths-ignore.
   changes:
     name: Changed backends
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.run_fast == 'true' || needs.ci-scope.outputs.run_extended == 'true' }}
     runs-on: ubuntu-latest
     outputs:
       backends: ${{ steps.detect.outputs.backends }}
@@ -61,10 +143,18 @@ jobs:
 
       - name: Detect changed backends
         id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
-          HEAD="${{ github.event.pull_request.head.sha || github.sha }}"
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" || "$REF" == refs/tags/* ]]; then
+            # Scheduled, tag, and dispatched runs have no meaningful change
+            # set; run every registered backend.
+            BACKENDS="$(python3 scripts/ci/changed_backends.py --all)"
+          elif [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             # First push of a new branch: no base commit to diff against.
             # Diff against the merge-base with main instead of running
             # every backend; fall back to --all only if that ref is missing.
@@ -92,6 +182,8 @@ jobs:
 
   format-check:
     name: Format Check
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.run_fast == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -108,6 +200,8 @@ jobs:
 
   backend-docs-check:
     name: Backend Docs Check
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.run_fast == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -123,6 +217,8 @@ jobs:
   # so it lands its verdict in the first few seconds of the run.
   include-audit:
     name: Include Audit
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.run_fast == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -132,6 +228,8 @@ jobs:
 
   cppcheck:
     name: Cppcheck
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.run_fast == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -159,8 +257,8 @@ jobs:
   # =============================================================
 
   clang-tidy:
-    needs: changes
-    if: ${{ needs.changes.outputs.clang_tidy_matrix != '[]' }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && needs.changes.outputs.clang_tidy_matrix != '[]' }}
     name: "Clang-Tidy / ${{ matrix.backend }}"
     runs-on: ubuntu-latest
     strategy:
@@ -225,8 +323,8 @@ jobs:
           '
 
   build-warnings:
-    needs: changes
-    if: ${{ needs.changes.outputs.build_warnings_matrix != '[]' }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && needs.changes.outputs.build_warnings_matrix != '[]' }}
     name: "Werror / ${{ matrix.backend }}"
     runs-on: ubuntu-latest
     strategy:
@@ -284,8 +382,8 @@ jobs:
           '
 
   sanitizers:
-    needs: changes
-    if: ${{ needs.changes.outputs.sanitizers_matrix != '[]' }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && needs.changes.outputs.sanitizers_matrix != '[]' }}
     name: "Sanitizers / ${{ matrix.backend }}"
     runs-on: ubuntu-latest
     strategy:
@@ -355,8 +453,8 @@ jobs:
   # runs every CApi* case ([D-21]).
   # =============================================================
   capi-consumer:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'OPENCV_DNN') }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'OPENCV_DNN') }}
     name: "C ABI / symbols + consumer proof"
     runs-on: ubuntu-latest
     steps:
@@ -409,8 +507,8 @@ jobs:
           '
 
   capi-tsan:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'OPENCV_DNN') }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'OPENCV_DNN') }}
     name: "C ABI / TSan"
     runs-on: ubuntu-latest
     steps:
@@ -469,8 +567,8 @@ jobs:
   # Runs on GitHub-hosted runners using Docker.
   # =============================================================
   build-and-test-cpu:
-    needs: changes
-    if: ${{ needs.changes.outputs.cpu_matrix != '[]' }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && needs.changes.outputs.cpu_matrix != '[]' }}
     name: "${{ matrix.backend }}"
     runs-on: ${{ matrix.runs_on || 'ubuntu-latest' }}
     strategy:
@@ -539,8 +637,8 @@ jobs:
   # OpenCV, CUDA, ONNX Runtime, or torch.
   # =============================================================
   default-nert:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'NERT') }}
+    needs: ci-scope
+    if: ${{ needs.ci-scope.outputs.run_fast == 'true' }}
     name: "Default NERT (no SDK)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -592,8 +690,8 @@ jobs:
   # plus the pinned torch export stack, hence this runs inside the onnx-runtime builder image.
   # =============================================================
   nert:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'NERT') }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'NERT') }}
     name: "NERT"
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -657,8 +755,8 @@ jobs:
   # Tests are skipped — they require a real GPU (see build-and-test-gpu).
   # =============================================================
   build-tensorrt:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'TENSORRT') }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'TENSORRT') }}
     name: TENSORRT build-only
     runs-on: ubuntu-latest
     steps:
@@ -704,8 +802,8 @@ jobs:
   # classified here; changed_backends.py fails open to all backends.
   # =============================================================
   build-libtensorflow-gpu:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'LIBTENSORFLOW') }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'LIBTENSORFLOW') }}
     name: LIBTENSORFLOW GPU build-only
     runs-on: ubuntu-latest
     steps:
@@ -740,8 +838,8 @@ jobs:
   # model export requires Python torch install done separately)
   # =============================================================
   build-executorch:
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'EXECUTORCH') }}
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'EXECUTORCH') }}
     name: EXECUTORCH build-only
     runs-on: ubuntu-latest
     steps:
@@ -789,17 +887,32 @@ jobs:
   # use and took the Windows vcpkg archives with it, turning a 58s
   # `Windows / OPENCV_DNN` back into a ~40 minute build of OpenCV from source.
   #
-  # Trim right where the pressure is made, rather than on a schedule: a
-  # `schedule:` trigger only fires from the default branch, which is `master`
-  # and release-only, so a scheduled-only prune would sit dormant on `develop`
-  # for as long as a release takes.
+  # Trim right where the pressure is made: cache-prune.yml also has a daily
+  # schedule, and this call trims after extended tag runs that write BuildKit
+  # caches. Fast push/main runs do not write those caches and skip the call.
   #
   # if: always() because the blobs are written whether or not the build that
   # wrote them passed, and only on push because that is the event `--cache-to`
   # is gated on above.
+  # Extended-only compatibility and Windows workflows. Keeping them as
+  # reusable called workflows means normal PRs never start them at all, while
+  # full-ci labels, tags, schedule, and dispatch reach them through ci-scope.
+  opencv-compatibility:
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && contains(fromJSON(needs.changes.outputs.backends), 'OPENCV_DNN') }}
+    uses: ./.github/workflows/opencv-compatibility.yml
+
+  windows-build:
+    needs: [ci-scope, changes]
+    if: ${{ needs.ci-scope.outputs.run_extended == 'true' && needs.changes.outputs.backends != '[]' }}
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      backends: ${{ needs.changes.outputs.backends }}
+
   prune-caches:
     name: Prune BuildKit caches
     needs:
+      - ci-scope
       - changes
       - clang-tidy
       - build-warnings
@@ -807,7 +920,7 @@ jobs:
       - build-and-test-cpu
       - build-tensorrt
       - build-executorch
-    if: always() && github.event_name == 'push' && needs.changes.outputs.backends != '[]'
+    if: always() && needs.ci-scope.outputs.run_extended == 'true' && github.event_name == 'push' && needs.changes.outputs.backends != '[]'
     permissions:
       actions: write
     uses: ./.github/workflows/cache-prune.yml

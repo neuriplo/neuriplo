@@ -1,106 +1,30 @@
 name: Windows Build
 
+# Reusable extended-only workflow. ci.yml invokes it when the extended matrix
+# is enabled and passes the selected backend ids. Manual dispatch defaults to
+# building both Windows backends.
 on:
-  push:
-    branches:
-      - main
-      - feature/windows-support
-      - 'feature/**'
-      - 'refactor/**'
-    # The same paths as pull_request below. Without this, every push to main
-    # or any feature/** branch ran the whole Windows matrix whatever it touched:
-    # the PR #32 merge started a Windows run while changing no Windows file.
-    # Keep the two lists identical, so a change that is worth a Windows check on
-    # a PR is worth one on the merge that follows it.
-    #
-    # versions.env is in the list because it decides what these jobs build
-    # against: the ONNX job reads ONNX_RUNTIME_VERSION from it to form the
-    # download URL, and cmake/versions.cmake consumes the rest. Without it a
-    # dependency bump -- the change most likely to break a Windows build --
-    # would be the one change that never gets a Windows check.
-    paths:
-      - CMakeLists.txt
-      - cmake/**
-      - include/**
-      - src/**
-      - backends/**
-      - test/public-headers/**
-      - versions.env
-      - .github/workflows/windows-build.yml
-  pull_request:
-    branches:
-      - main
-    paths:
-      - CMakeLists.txt
-      - cmake/**
-      - include/**
-      - src/**
-      - backends/**
-      - test/public-headers/**
-      - versions.env
-      - .github/workflows/windows-build.yml
+  workflow_call:
+    inputs:
+      backends:
+        description: 'JSON array of selected backend ids'
+        required: false
+        type: string
+        default: '["OPENCV_DNN","ONNX_RUNTIME"]'
   workflow_dispatch:
+    inputs:
+      backends:
+        description: 'JSON array of backends to build'
+        required: false
+        type: string
+        default: '["OPENCV_DNN","ONNX_RUNTIME"]'
 
-# vcpkg was cloned at whatever master happened to be, so the port versions --
-# and with them the ~20 minutes spent building OpenCV from source -- changed
-# from run to run, and no binary cache could be keyed on them. Pin a release
-# tag: the builds become reproducible and the cache below becomes reusable.
 env:
   VCPKG_VERSION: '2026.07.29'
 
-# github.ref differs between the two events that can start this workflow for
-# one branch -- refs/heads/<branch> on push, refs/pull/<n>/merge on
-# pull_request -- so keying on it put the two in separate groups and ran the
-# whole matrix twice for every branch with an open PR. head_ref is the branch
-# name on pull_request and empty on push, so this collapses both onto the
-# branch name and lets cancel-in-progress do its job.
-#
-# The head repository is part of the key too: two PRs from different forks can
-# share a branch name, and keying on the name alone would let one cancel the
-# other's whole matrix. github.event.pull_request is null on push, so that
-# falls back to this repository.
-concurrency:
-  group: >-
-    ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
-
+# Called by ci.yml under the caller's concurrency group; manual dispatch has no
+# separate concurrency guard because the Windows jobs are read-only builds.
 jobs:
-
-  # Backend-aware gating: the Windows matrix covers OPENCV_DNN and
-  # ONNX_RUNTIME only, so GGML-only (or other backend-only) changes must not
-  # spend two Windows runners. The mapping lives in
-  # scripts/ci/changed_backends.py (WORKFLOW_BACKENDS); these jobs consume it
-  # the same way ci.yml does.
-  changes:
-    name: Changed backends
-    runs-on: ubuntu-latest
-    outputs:
-      backends: ${{ steps.detect.outputs.backends }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Detect changed backends
-        id: detect
-        run: |
-          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
-          HEAD="${{ github.event.pull_request.head.sha || github.sha }}"
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            # First push of a new branch: no base commit to diff against.
-            # Diff against the merge-base with main instead of running
-            # every backend; fall back to --all only if that ref is missing.
-            git fetch --no-tags --quiet origin main 2>/dev/null || true
-            MB="$(git merge-base "$HEAD" origin/main 2>/dev/null || true)"
-            if [ -n "$MB" ]; then
-              BACKENDS="$(python3 scripts/ci/changed_backends.py --base "$MB" --head "$HEAD")"
-            else
-              BACKENDS="$(python3 scripts/ci/changed_backends.py --all)"
-            fi
-          else
-            BACKENDS="$(python3 scripts/ci/changed_backends.py --base "$BASE" --head "$HEAD")"
-          fi
-          echo "backends=$BACKENDS" >> "$GITHUB_OUTPUT"
-          echo "Changed backends: $BACKENDS"
 
   # ── Public headers without OpenCV ──────────────────────────────────
   # OpenCV belongs to the opencv-dnn backend alone. This job configures
@@ -178,8 +102,7 @@ jobs:
   # ── OpenCV DNN ─────────────────────────────────────────────────────
   build-windows-opencvdnn:
     name: Windows / OPENCV_DNN
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'OPENCV_DNN') }}
+    if: ${{ contains(fromJSON(inputs.backends), 'OPENCV_DNN') }}
     runs-on: windows-latest
     # Generous only because a cold vcpkg cache builds OpenCV from source, which
     # was observed taking 40 minutes; cached runs finish in a few. Kept above
@@ -246,8 +169,7 @@ jobs:
   # ── ONNX Runtime ───────────────────────────────────────────────────
   build-windows-onnxruntime:
     name: Windows / ONNX_RUNTIME
-    needs: changes
-    if: ${{ contains(fromJSON(needs.changes.outputs.backends), 'ONNX_RUNTIME') }}
+    if: ${{ contains(fromJSON(inputs.backends), 'ONNX_RUNTIME') }}
     runs-on: windows-latest
     timeout-minutes: 30
 
