@@ -3,11 +3,11 @@ name: Windows Build
 on:
   push:
     branches:
+      - main
       - feature/windows-support
-      - develop
       - 'feature/**'
       - 'refactor/**'
-    # The same paths as pull_request below. Without this, every push to develop
+    # The same paths as pull_request below. Without this, every push to main
     # or any feature/** branch ran the whole Windows matrix whatever it touched:
     # the PR #32 merge started a Windows run while changing no Windows file.
     # Keep the two lists identical, so a change that is worth a Windows check on
@@ -29,7 +29,7 @@ on:
       - .github/workflows/windows-build.yml
   pull_request:
     branches:
-      - develop
+      - main
     paths:
       - CMakeLists.txt
       - cmake/**
@@ -87,10 +87,10 @@ jobs:
           HEAD="${{ github.event.pull_request.head.sha || github.sha }}"
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             # First push of a new branch: no base commit to diff against.
-            # Diff against the merge-base with develop instead of running
+            # Diff against the merge-base with main instead of running
             # every backend; fall back to --all only if that ref is missing.
-            git fetch --no-tags --quiet origin develop 2>/dev/null || true
-            MB="$(git merge-base "$HEAD" origin/develop 2>/dev/null || true)"
+            git fetch --no-tags --quiet origin main 2>/dev/null || true
+            MB="$(git merge-base "$HEAD" origin/main 2>/dev/null || true)"
             if [ -n "$MB" ]; then
               BACKENDS="$(python3 scripts/ci/changed_backends.py --base "$MB" --head "$HEAD")"
             else

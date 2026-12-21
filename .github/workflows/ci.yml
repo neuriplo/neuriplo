@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, develop, 'release/**', 'feature/**', 'refactor/**']
+    branches: [main]
     # Documentation-only pushes do not need the backend matrix. Keep this
     # list in sync with pull_request below: if any non-doc file changes, CI
     # still runs. `**.md` covers every Markdown file at any depth.
@@ -12,7 +12,7 @@ on:
       - '**.md'
       - LICENSE
   pull_request:
-    branches: [master, develop, 'release/**', 'feature/**']
+    branches: [main]
     paths-ignore:
       - 'docs/**'
       - 'specs/**'
@@ -66,10 +66,10 @@ jobs:
           HEAD="${{ github.event.pull_request.head.sha || github.sha }}"
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
             # First push of a new branch: no base commit to diff against.
-            # Diff against the merge-base with develop instead of running
+            # Diff against the merge-base with main instead of running
             # every backend; fall back to --all only if that ref is missing.
-            git fetch --no-tags --quiet origin develop 2>/dev/null || true
-            MB="$(git merge-base "$HEAD" origin/develop 2>/dev/null || true)"
+            git fetch --no-tags --quiet origin main 2>/dev/null || true
+            MB="$(git merge-base "$HEAD" origin/main 2>/dev/null || true)"
             if [ -n "$MB" ]; then
               BACKENDS="$(python3 scripts/ci/changed_backends.py --base "$MB" --head "$HEAD")"
             else

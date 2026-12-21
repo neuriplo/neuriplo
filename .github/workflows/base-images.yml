@@ -8,7 +8,7 @@ name: SDK base images
 
 on:
   push:
-    branches: [develop, master, 'release/**', 'feature/**']
+    branches: [main]
     paths:
       - docker/Dockerfile.libtorch
       - scripts/ci/check_libtorch_sdk.py
@@ -25,9 +25,8 @@ on:
       - docker/Dockerfile.openvino
       - docker/Dockerfile.ggml
       - .github/workflows/base-images.yml
-  # schedule: only fires once this file reaches the default branch (master,
-  # release-only). The push trigger above is what refreshes bases on develop
-  # in the meantime. Weekly cadence picks up upstream Ubuntu security updates.
+  # schedule: only fires once this file reaches the default branch (main).
+  # Weekly cadence picks up upstream Ubuntu security updates.
   schedule:
     - cron: '23 3 * * 1'
   workflow_dispatch:

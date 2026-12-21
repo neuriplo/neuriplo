@@ -39,7 +39,7 @@ on:
         default: false
   schedule:
     # Only fires once this file reaches the default branch; the call from ci.yml
-    # is what keeps the budget honest on develop in the meantime.
+    # is what keeps the budget honest on main in the meantime.
     - cron: '17 4 * * *'
 
 permissions:

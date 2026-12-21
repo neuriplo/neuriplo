@@ -2,10 +2,10 @@ name: OpenCV compatibility
 
 on:
   push:
-    branches: [master, develop, 'release/**', 'feature/**']
+    branches: [main]
     paths-ignore: ['docs/**', 'specs/**', '**.md', LICENSE]
   pull_request:
-    branches: [master, develop, 'release/**', 'feature/**']
+    branches: [main]
     paths-ignore: ['docs/**', 'specs/**', '**.md', LICENSE]
 
 concurrency:
@@ -35,8 +35,8 @@ jobs:
             # First push of a new branch: no base commit to diff against.
             # Diff against the merge-base with develop instead of running
             # every backend; fall back to --all only if that ref is missing.
-            git fetch --no-tags --quiet origin develop 2>/dev/null || true
-            MB="$(git merge-base "$HEAD" origin/develop 2>/dev/null || true)"
+            git fetch --no-tags --quiet origin main 2>/dev/null || true
+            MB="$(git merge-base "$HEAD" origin/main 2>/dev/null || true)"
             if [ -n "$MB" ]; then
               BACKENDS="$(python3 scripts/ci/changed_backends.py --base "$MB" --head "$HEAD")"
             else
