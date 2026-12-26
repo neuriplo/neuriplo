@@ -12,6 +12,12 @@ OpenVINO, LibTorch, ExecuTorch, LiteRT, llama.cpp and more, plus NVIDIA DALI for
 GPU preprocessing. Neuriplo's default backend is NERT (Neuriplo Engine Runtime),
 an experimental first-party runtime developed in its own repository.
 
+> **Always use a tagged release.** Do not depend on or build from branch tips
+> (`main`, `master`, `develop`, or feature branches); check out a release tag
+> from the [releases](https://github.com/neuriplo/neuriplo/releases) page or
+> pin that tag in `FetchContent` or `versions.env`. Branch tips are development
+> snapshots and are not guaranteed to be compatible across repositories.
+
 Write your application once against `InferenceInterface`, then pick the runtime
 that fits your model and hardware at build time, without rewriting code around
 each vendor SDK. Neuriplo is the backend layer of
@@ -59,6 +65,7 @@ requires nor links it.
 ```bash
 git clone https://github.com/neuriplo/neuriplo.git
 cd neuriplo
+git checkout "$(git describe --tags --abbrev=0)"  # always build a tagged release
 cmake -S . -B build            # fetches NERT at NERT_VERSION
 cmake --build build --parallel
 ```
